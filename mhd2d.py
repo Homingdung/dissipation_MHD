@@ -70,21 +70,51 @@ lu = {
 sp = lu
 
 
-# physical paramters
-nu    = Constant(0)
-eta   = Constant(0)
-S     = Constant(1)
-theta = Constant(1)   # ideal run -> theta=0 so the (u x B, ut x B) friction term vanishes
+# experiment selector
+ic = "decay"   # "sp" Biskamp-Welter 1989 ideal pair; "ozt" Orszag-Tang-like dissipative;
+              # "decay" 2D MHD decaying turbulence (random-ring IC)
 
-# time paramter
-dt = Constant(0.1)
-T = 10
+if ic == "sp":
+    # ideal Biskamp-Welter sinusoidal-pair run
+    nu    = Constant(0)
+    eta   = Constant(0)
+    S     = Constant(1)
+    theta = Constant(1)   # set 0 to disable (u x B, ut x B) magnetic-friction term
+    dt    = Constant(0.1)
+    T     = 10
+    baseN = 32
+    k     = 1
+elif ic == "ozt":
+    # Orszag-Tang-like: Biskamp-Welter IC with physical viscosity / resistivity
+    nu    = Constant(0)
+    eta   = Constant(0)
+    S     = Constant(1)
+    theta = Constant(1)
+    dt    = Constant(0.1)
+    T     = 20.0
+    baseN = 100
+    k     = 1
+elif ic == "decay":
+    # 2D MHD decaying turbulence: <B^2> ~ t^-1, ell ~ t^1/2 in selective-decay regime.
+    # <A^2> is the rugged invariant -- a stiff test of the scheme.
+    nu    = Constant(0)
+    eta   = Constant(0)
+    S     = Constant(1)
+    theta = Constant(1)
+    dt    = Constant(0.1)
+    T     = 100.0
+    baseN = 64
+    k     = 1
+    # random-ring IC parameters (Hatori 1984; Biskamp-Welter 1989)
+    decay_seed    = 42
+    decay_k_peak  = 4
+    decay_k_width = 2
+    decay_amp     = 0.1
+else:
+    raise ValueError(f"unknown ic: {ic!r}")
+
 t = Constant(0)
 
-# space parameter
-baseN = 32
-k = 1
-ic = "sp"   # Biskamp-Welter 1989 sinusoidal pair
 mesh = PeriodicUnitSquareMesh(baseN, baseN)
 mesh.coordinates.dat.data_with_halos[:] = 2 * pi * mesh.coordinates.dat.data_with_halos
 
@@ -137,9 +167,30 @@ F =(
     - inner(B_avg, vcurl(jt)) * dx
 )
 
-# ---- initial condition: "sp" (Biskamp-Welter 1989) ----------------------
-phi = cos(x + 1.4) + cos(y + 0.5)
-psi = cos(2*x + 2.3) + cos(y + 4.1)
+# ---- initial condition --------------------------------------------------
+if ic == "decay":
+    # Random-ring IC peaked at k = k_peak (Hatori 1984; Biskamp-Welter 1989).
+    # psi -> u via v_grad; phi -> A = -phi, B = v_grad(phi). Reproducible via seed.
+    rng_decay = np.random.default_rng(decay_seed)
+    psi = Constant(0.0)
+    phi = Constant(0.0)
+    kmax_int = int(decay_k_peak + decay_k_width / 2)
+    for kx in range(0, kmax_int + 1):
+        for ky in range(-kmax_int, kmax_int + 1):
+            if kx == 0 and ky <= 0:
+                continue
+            kmod = float(np.hypot(kx, ky))
+            if abs(kmod - decay_k_peak) > decay_k_width / 2:
+                continue
+            ph_p = float(rng_decay.uniform(0, 2 * np.pi))
+            ph_a = float(rng_decay.uniform(0, 2 * np.pi))
+            a_k  = decay_amp / kmod
+            psi = psi + Constant(a_k) * cos(Constant(kx)*x + Constant(ky)*y + Constant(ph_p))
+            phi = phi + Constant(a_k) * cos(Constant(kx)*x + Constant(ky)*y + Constant(ph_a))
+else:
+    # "sp" / "ozt": Biskamp-Welter 1989 sinusoidal pair
+    phi = cos(x + 1.4) + cos(y + 0.5)
+    psi = cos(2*x + 2.3) + cos(y + 4.1)
 
 u_init = v_grad(psi)
 w_init = scurl(u_init)
@@ -201,12 +252,22 @@ if mesh.comm.rank == 0:
     os.makedirs(out_dir, exist_ok=True)
 
 data_csv = os.path.join(out_dir, "data.csv")
+spectrum_csv = os.path.join(out_dir, "spectrum_all.csv")
+pvd_path = os.path.join(out_dir, "solution.pvd")
 fieldnames = ["t", "energy", "cross_helicity", "mean_sq_potential",
               "divu", "divB"]
 
 if mesh.comm.rank == 0:
     with open(data_csv, "w", newline="") as f:
         csv.DictWriter(f, fieldnames=fieldnames).writeheader()
+
+# rename subfunctions for readable VTK field names
+z.subfunctions[0].rename("u")
+z.subfunctions[2].rename("w")
+z.subfunctions[3].rename("A")
+z.subfunctions[4].rename("B")
+z.subfunctions[5].rename("j")
+pvd = VTKFile(pvd_path)
 
 # ---- param.txt -----------------------------------------------------------
 def write_params_file(path, params):
@@ -217,18 +278,23 @@ def write_params_file(path, params):
                                  "Vd.dim", "Vc.dim", "Q.dim", "Vn.dim", "Z.dim",
                                  "dofs_per_core"]),
         ("# physical parameters", ["nu", "eta", "S", "theta"]),
+        ("# decay IC parameters", ["decay_seed", "decay_k_peak",
+                                   "decay_k_width", "decay_amp"]),
         ("# solver",            ["snes_type", "snes_rtol", "snes_atol",
                                  "ksp_type", "pc_type", "telescope_factor"]),
         ("# bcs",               ["bcs"]),
-        ("# output",            ["output_dir", "data_csv"]),
+        ("# output",            ["output_dir", "data_csv", "spectrum_csv", "pvd"]),
     ]
     with open(path, "w") as f:
         f.write("# =============================\n")
         f.write("# Numerical Experiment Parameters\n")
         f.write("# =============================\n\n")
         for title, keys in order_groups:
+            present = [k for k in keys if k in params]
+            if not present:
+                continue
             f.write(title + "\n")
-            for key in keys:
+            for key in present:
                 f.write(f"{key}: {params[key]}\n")
             f.write("\n")
 
@@ -263,8 +329,90 @@ if mesh.comm.rank == 0:
         "bcs":              "periodic (None)",
         "output_dir":       out_dir,
         "data_csv":         data_csv,
+        "spectrum_csv":     spectrum_csv,
+        "pvd":              pvd_path,
     }
+    if ic == "decay":
+        params.update({
+            "decay_seed":     decay_seed,
+            "decay_k_peak":   decay_k_peak,
+            "decay_k_width":  decay_k_width,
+            "decay_amp":      decay_amp,
+        })
     write_params_file(os.path.join(out_dir, "param.txt"), params)
+
+# ---- spectrum ------------------------------------------------------------
+def spectrum_and_save(u, B, A, tval,
+                      save_dir=out_dir,
+                      aggregate_filename="spectrum_all.csv"):
+    """2D shell-averaged spectra of u, B, A and cross-helicity at time tval,
+    appended to <save_dir>/<aggregate_filename> on rank 0."""
+    rank = mesh.comm.rank
+    N = baseN
+
+    xs = np.linspace(0, 2 * np.pi, N, endpoint=False)
+    ys = np.linspace(0, 2 * np.pi, N, endpoint=False)
+    points = np.array([[xs[i], ys[j]] for i in range(N) for j in range(N)])
+
+    u_at = np.array(u.at(points, tolerance=1e-10))
+    B_at = np.array(B.at(points, tolerance=1e-10))
+    A_at = np.array(A.at(points, tolerance=1e-10))
+
+    E_u_physical = 0.5 * float(assemble(inner(u, u) * dx))
+    E_B_physical = 0.5 * float(assemble(inner(B, B) * dx))
+
+    if rank != 0:
+        return
+
+    u_vals = u_at.reshape(N, N, 2)
+    B_vals = B_at.reshape(N, N, 2)
+    A_vals = A_at.reshape(N, N)
+
+    norm_factor = float(N) ** 4
+
+    uhat_x = np.fft.fftn(u_vals[:, :, 0])
+    uhat_y = np.fft.fftn(u_vals[:, :, 1])
+    Bhat_x = np.fft.fftn(B_vals[:, :, 0])
+    Bhat_y = np.fft.fftn(B_vals[:, :, 1])
+    Ahat   = np.fft.fftn(A_vals)
+
+    kx = np.fft.fftfreq(N, d=2*np.pi/N) * 2*np.pi
+    ky = np.fft.fftfreq(N, d=2*np.pi/N) * 2*np.pi
+    KX, KY = np.meshgrid(kx, ky, indexing="ij")
+    K = np.sqrt(KX**2 + KY**2)
+
+    E_u_k     = 0.5 * (np.abs(uhat_x)**2 + np.abs(uhat_y)**2) / norm_factor
+    E_B_k     = 0.5 * (np.abs(Bhat_x)**2 + np.abs(Bhat_y)**2) / norm_factor
+    E_A_k     = 0.5 *  np.abs(Ahat)**2                         / norm_factor
+    H_cross_k = np.real(uhat_x * np.conj(Bhat_x)
+                       + uhat_y * np.conj(Bhat_y))             / norm_factor
+
+    kmax = int(np.max(K)) + 1
+    E_u, E_B, E_A, H_cross = (np.zeros(kmax) for _ in range(4))
+    for kk in range(kmax):
+        mask = (K >= kk) & (K < kk + 1)
+        E_u[kk]     = np.sum(E_u_k[mask])
+        E_B[kk]     = np.sum(E_B_k[mask])
+        E_A[kk]     = np.sum(E_A_k[mask])
+        H_cross[kk] = np.sum(H_cross_k[mask])
+
+    print(f"[spectrum check] E_u spectral={np.sum(E_u):.6e}, "
+          f"physical={E_u_physical:.6e}", flush=True)
+    print(f"[spectrum check] E_B spectral={np.sum(E_B):.6e}, "
+          f"physical={E_B_physical:.6e}", flush=True)
+
+    agg_path = os.path.join(save_dir, aggregate_filename)
+    file_exists = os.path.exists(agg_path)
+    with open(agg_path, "a", newline="") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow(["t", "k", "E_u", "E_B", "E_A", "H_cross", "E_total"])
+        for kk in range(1, kmax):
+            writer.writerow([float(tval), int(kk),
+                             float(E_u[kk]), float(E_B[kk]),
+                             float(E_A[kk]), float(H_cross[kk]),
+                             float(E_u[kk] + E_B[kk])])
+
 
 # ---- diagnostics ---------------------------------------------------------
 def compute_row(zfn, tval):
@@ -287,6 +435,13 @@ if mesh.comm.rank == 0:
         csv.DictWriter(f, fieldnames=fieldnames).writerow(row)
     print(row, flush=True)
 
+pvd.write(z.subfunctions[0], z.subfunctions[2], z.subfunctions[3],
+          z.subfunctions[4], z.subfunctions[5], time=float(t))
+
+if ic != "sp":
+    spectrum_and_save(z.subfunctions[0], z.subfunctions[4],
+                      z.subfunctions[3], float(t))
+
 # ---- time loop -----------------------------------------------------------
 GREEN = "\033[1;37;32m%s\033[0m"
 while float(t) < float(T) - 1.0e-10:
@@ -301,4 +456,9 @@ while float(t) < float(T) - 1.0e-10:
         with open(data_csv, "a", newline="") as f:
             csv.DictWriter(f, fieldnames=fieldnames).writerow(row)
         print(row, flush=True)
+    pvd.write(z.subfunctions[0], z.subfunctions[2], z.subfunctions[3],
+              z.subfunctions[4], z.subfunctions[5], time=float(t))
+    if ic != "sp":
+        spectrum_and_save(z.subfunctions[0], z.subfunctions[4],
+                          z.subfunctions[3], float(t))
     z_prev.assign(z)
